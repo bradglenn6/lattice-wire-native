@@ -16,6 +16,11 @@
 #include "zero_rtt_engine.h"
 #include "monocypher.h"
 
+extern "C" {
+#include "../deps/mlkem512/clean/kem.h"
+#include "../deps/mlkem512/common/fips202.h"
+}
+
 namespace {
 
 constexpr napi_type_tag kReplayWindowTypeTag = {
@@ -874,6 +879,242 @@ napi_value DecapsulateMlKem512(napi_env env, napi_callback_info info) {
     return nullptr;
   }
   return shared_secret.value;
+}
+
+constexpr std::size_t kAcvpSeedBytes = 32;
+constexpr std::uint16_t kAcvpKyberQ = 3329;
+
+bool AcvpExtractUint8View(napi_env env, napi_value val,
+                          const std::uint8_t** out_data,
+                          std::size_t* out_len) {
+  bool is_typed = false;
+  if (napi_is_typedarray(env, val, &is_typed) != napi_ok || !is_typed) {
+    return false;
+  }
+  napi_typedarray_type type;
+  std::size_t length = 0;
+  void* data = nullptr;
+  if (napi_get_typedarray_info(env, val, &type, &length, &data, nullptr,
+                               nullptr) != napi_ok ||
+      type != napi_uint8_array) {
+    return false;
+  }
+  *out_data = static_cast<const std::uint8_t*>(data);
+  *out_len = length;
+  return true;
+}
+
+bool AcvpCtMemEq(const std::uint8_t* a, const std::uint8_t* b,
+                 std::size_t len) noexcept {
+  std::uint8_t diff = 0;
+  for (std::size_t i = 0; i < len; ++i) {
+    diff |= static_cast<std::uint8_t>(a[i] ^ b[i]);
+  }
+  return diff == 0;
+}
+
+// FIPS 203 Section 7.2: Encapsulation Key Check (length + 12-bit coeff < 3329)
+bool AcvpCheckEk(const std::uint8_t* ek, std::size_t len) noexcept {
+  if (len != lattice_wire::MlKem512::kPublicKeySize) {
+    return false;
+  }
+  for (std::size_t i = 0; i < 768; i += 3) {
+    const std::uint16_t c0 =
+        static_cast<std::uint16_t>(ek[i]) |
+        (static_cast<std::uint16_t>(ek[i + 1] & 0x0F) << 8);
+    const std::uint16_t c1 =
+        static_cast<std::uint16_t>(ek[i + 1] >> 4) |
+        (static_cast<std::uint16_t>(ek[i + 2]) << 4);
+    if (c0 >= kAcvpKyberQ || c1 >= kAcvpKyberQ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// FIPS 203 Section 7.3: Decapsulation Key Check (length + H(ek) hash check)
+bool AcvpCheckDk(const std::uint8_t* dk, std::size_t len) noexcept {
+  if (len != lattice_wire::MlKem512::kSecretKeySize) {
+    return false;
+  }
+  std::uint8_t computed_h[32];
+  sha3_256(computed_h, dk + 768, lattice_wire::MlKem512::kPublicKeySize);
+  const bool match = AcvpCtMemEq(computed_h, dk + 1568, sizeof(computed_h));
+  crypto_wipe(computed_h, sizeof(computed_h));
+  return match;
+}
+
+napi_value ValidateMlKem512EncapsulationKey(napi_env env,
+                                            napi_callback_info info) {
+  std::size_t argc = 1;
+  napi_value args[1];
+  if (!CheckNapi(env, napi_get_cb_info(env, info, &argc, args, nullptr, nullptr),
+                 "Unable to read arguments")) {
+    return nullptr;
+  }
+  bool ok = false;
+  const std::uint8_t* ek = nullptr;
+  std::size_t ek_len = 0;
+  if (argc == 1 && AcvpExtractUint8View(env, args[0], &ek, &ek_len)) {
+    ok = AcvpCheckEk(ek, ek_len);
+  }
+  napi_value result = nullptr;
+  return CheckNapi(env, napi_get_boolean(env, ok, &result),
+                   "Unable to create validation result")
+             ? result
+             : nullptr;
+}
+
+napi_value ValidateMlKem512DecapsulationKey(napi_env env,
+                                            napi_callback_info info) {
+  std::size_t argc = 1;
+  napi_value args[1];
+  if (!CheckNapi(env, napi_get_cb_info(env, info, &argc, args, nullptr, nullptr),
+                 "Unable to read arguments")) {
+    return nullptr;
+  }
+  bool ok = false;
+  const std::uint8_t* dk = nullptr;
+  std::size_t dk_len = 0;
+  if (argc == 1 && AcvpExtractUint8View(env, args[0], &dk, &dk_len)) {
+    ok = AcvpCheckDk(dk, dk_len);
+  }
+  napi_value result = nullptr;
+  return CheckNapi(env, napi_get_boolean(env, ok, &result),
+                   "Unable to create validation result")
+             ? result
+             : nullptr;
+}
+
+napi_value AcvpKeyGenMlKem512(napi_env env, napi_callback_info info) {
+  std::size_t argc = 2;
+  napi_value args[2];
+  if (!CheckNapi(env, napi_get_cb_info(env, info, &argc, args, nullptr, nullptr),
+                 "Unable to read arguments")) {
+    return nullptr;
+  }
+  const std::uint8_t* d = nullptr;
+  const std::uint8_t* z = nullptr;
+  std::size_t d_len = 0;
+  std::size_t z_len = 0;
+  if (argc != 2 || !AcvpExtractUint8View(env, args[0], &d, &d_len) ||
+      !AcvpExtractUint8View(env, args[1], &z, &z_len)) {
+    napi_throw_type_error(env, nullptr,
+                          "Expected (d: Uint8Array, z: Uint8Array)");
+    return nullptr;
+  }
+  if (d_len != kAcvpSeedBytes || z_len != kAcvpSeedBytes) {
+    napi_throw_range_error(env, nullptr, "d and z must each be 32 bytes");
+    return nullptr;
+  }
+
+  std::uint8_t coins[64];
+  std::memcpy(coins, d, kAcvpSeedBytes);
+  std::memcpy(coins + kAcvpSeedBytes, z, kAcvpSeedBytes);
+
+  void* ek_ptr = nullptr;
+  void* dk_ptr = nullptr;
+  napi_value ek_buf = nullptr;
+  napi_value dk_buf = nullptr;
+  if (!CheckNapi(env,
+                 napi_create_buffer(env, lattice_wire::MlKem512::kPublicKeySize,
+                                    &ek_ptr, &ek_buf),
+                 "Unable to allocate ML-KEM encapsulation key") ||
+      !CheckNapi(env,
+                 napi_create_buffer(env, lattice_wire::MlKem512::kSecretKeySize,
+                                    &dk_ptr, &dk_buf),
+                 "Unable to allocate ML-KEM decapsulation key")) {
+    crypto_wipe(coins, sizeof(coins));
+    return nullptr;
+  }
+
+  const int rc = PQCLEAN_MLKEM512_CLEAN_crypto_kem_keypair_derand(
+      static_cast<std::uint8_t*>(ek_ptr), static_cast<std::uint8_t*>(dk_ptr),
+      coins);
+  crypto_wipe(coins, sizeof(coins));
+  if (rc != 0) {
+    crypto_wipe(dk_ptr, lattice_wire::MlKem512::kSecretKeySize);
+    napi_throw_error(env, nullptr, "ML-KEM-512 keypair_derand failed");
+    return nullptr;
+  }
+
+  napi_value out = nullptr;
+  if (!CheckNapi(env, napi_create_object(env, &out),
+                 "Unable to create ACVP keyGen result") ||
+      !CheckNapi(env, napi_set_named_property(env, out, "ek", ek_buf),
+                 "Unable to set ek") ||
+      !CheckNapi(env, napi_set_named_property(env, out, "dk", dk_buf),
+                 "Unable to set dk")) {
+    return nullptr;
+  }
+  return out;
+}
+
+napi_value AcvpEncapsulateMlKem512(napi_env env, napi_callback_info info) {
+  std::size_t argc = 2;
+  napi_value args[2];
+  if (!CheckNapi(env, napi_get_cb_info(env, info, &argc, args, nullptr, nullptr),
+                 "Unable to read arguments")) {
+    return nullptr;
+  }
+  const std::uint8_t* ek = nullptr;
+  const std::uint8_t* m = nullptr;
+  std::size_t ek_len = 0;
+  std::size_t m_len = 0;
+  if (argc != 2 || !AcvpExtractUint8View(env, args[0], &ek, &ek_len) ||
+      !AcvpExtractUint8View(env, args[1], &m, &m_len)) {
+    napi_throw_type_error(env, nullptr,
+                          "Expected (ek: Uint8Array, m: Uint8Array)");
+    return nullptr;
+  }
+  if (ek_len != lattice_wire::MlKem512::kPublicKeySize ||
+      m_len != kAcvpSeedBytes) {
+    napi_throw_range_error(env, nullptr,
+                           "Invalid ek (800 B) or m (32 B) length");
+    return nullptr;
+  }
+  if (!AcvpCheckEk(ek, ek_len)) {
+    napi_throw_range_error(env, nullptr,
+                           "Invalid ML-KEM-512 encapsulation key");
+    return nullptr;
+  }
+
+  void* ct_ptr = nullptr;
+  void* ss_ptr = nullptr;
+  napi_value ct_buf = nullptr;
+  napi_value ss_buf = nullptr;
+  if (!CheckNapi(env,
+                 napi_create_buffer(env,
+                                    lattice_wire::MlKem512::kCiphertextSize,
+                                    &ct_ptr, &ct_buf),
+                 "Unable to allocate ML-KEM ciphertext") ||
+      !CheckNapi(env,
+                 napi_create_buffer(env,
+                                    lattice_wire::MlKem512::kSharedSecretSize,
+                                    &ss_ptr, &ss_buf),
+                 "Unable to allocate ML-KEM shared secret")) {
+    return nullptr;
+  }
+
+  const int rc = PQCLEAN_MLKEM512_CLEAN_crypto_kem_enc_derand(
+      static_cast<std::uint8_t*>(ct_ptr), static_cast<std::uint8_t*>(ss_ptr),
+      ek, m);
+  if (rc != 0) {
+    crypto_wipe(ss_ptr, lattice_wire::MlKem512::kSharedSecretSize);
+    napi_throw_error(env, nullptr, "ML-KEM-512 enc_derand failed");
+    return nullptr;
+  }
+
+  napi_value out = nullptr;
+  if (!CheckNapi(env, napi_create_object(env, &out),
+                 "Unable to create ACVP encaps result") ||
+      !CheckNapi(env, napi_set_named_property(env, out, "c", ct_buf),
+                 "Unable to set c") ||
+      !CheckNapi(env, napi_set_named_property(env, out, "k", ss_buf),
+                 "Unable to set k")) {
+    return nullptr;
+  }
+  return out;
 }
 
 napi_value DeriveZeroRttKey(napi_env env, napi_callback_info info) {
@@ -2232,6 +2473,18 @@ napi_value Init(napi_env env, napi_value exports) {
        nullptr, napi_default, nullptr},
       {"decapsulateMlKem512", nullptr, DecapsulateMlKem512, nullptr, nullptr,
        nullptr, napi_default, nullptr},
+      // --- Added FIPS 203 ACVP & key-check exports ---
+      {"validateMlKem512EncapsulationKey", nullptr,
+       ValidateMlKem512EncapsulationKey, nullptr, nullptr, nullptr,
+       napi_default, nullptr},
+      {"validateMlKem512DecapsulationKey", nullptr,
+       ValidateMlKem512DecapsulationKey, nullptr, nullptr, nullptr,
+       napi_default, nullptr},
+      {"acvpKeyGenMlKem512", nullptr, AcvpKeyGenMlKem512, nullptr, nullptr,
+       nullptr, napi_default, nullptr},
+      {"acvpEncapsulateMlKem512", nullptr, AcvpEncapsulateMlKem512, nullptr,
+       nullptr, nullptr, napi_default, nullptr},
+      // -----------------------------------------------
       {"allocateSecret", nullptr, AllocateSecret, nullptr, nullptr, nullptr,
        napi_default, nullptr},
       {"destroySecret", nullptr, DestroySecret, nullptr, nullptr, nullptr,
@@ -2259,13 +2512,16 @@ napi_value Init(napi_env env, napi_value exports) {
       {"destroyOneRttState", nullptr, DestroyOneRttState, nullptr, nullptr,
        nullptr, napi_default, nullptr},
   };
-  if (!CheckNapi(env, napi_define_properties(env, exports, 22, properties),
+  // --- Updated count from 22 to automatic array length (26) ---
+  if (!CheckNapi(env,
+                 napi_define_properties(
+                     env, exports, sizeof(properties) / sizeof(properties[0]),
+                     properties),
                  "Unable to initialize native addon")) {
     return nullptr;
   }
   return exports;
 }
-
 }  // namespace
 
 NAPI_MODULE(NODE_GYP_MODULE_NAME, Init)

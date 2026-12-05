@@ -285,3 +285,8 @@ export class EpochKeyManager<W = ReplayWindowHandle | null> {
   destroy(): void;
   [Symbol.dispose](): void;
 }
+
+export function validateMlKem512EncapsulationKey(ek: Uint8Array): boolean;
+export function validateMlKem512DecapsulationKey(dk: Uint8Array): boolean;
+export function acvpKeyGenMlKem512(d: Uint8Array, z: Uint8Array): { ek: Buffer; dk: Buffer };
+export function acvpEncapsulateMlKem512(ek: Uint8Array, m: Uint8Array): { c: Buffer; k: Buffer };
