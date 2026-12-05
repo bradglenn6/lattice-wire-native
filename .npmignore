@@ -6,3 +6,7 @@ node_modules/
 *.tgz
 SPEC-LATTICE-WIRE-*.md
 test/*.mjs
+
+.acvp-cache/
+gh release create.txt
+metadata.json
