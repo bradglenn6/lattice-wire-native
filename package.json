@@ -1,6 +1,6 @@
 {
   "name": "@zerolabz/wire",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Sub-microsecond C++20 Node-API transport engine implementing SPEC-LATTICE-WIRE-02 (ML-KEM-512, ChaCha20-Poly1305, 0-RTT/1-RTT anti-replay, and mlock secret handles)",
   "type": "module",
   "types": "./index.d.ts",
